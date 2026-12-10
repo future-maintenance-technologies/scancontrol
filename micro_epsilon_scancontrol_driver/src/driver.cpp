@@ -36,9 +36,9 @@ ScanControlDriver::ScanControlDriver(const rclcpp::NodeOptions& options)
   this->get_parameter_or("partial_profile_data_width", config_.pp_point_data_width, 8);
 
   // Stamping: profiles are stamped at mid-exposure, mapped from the sensor clock onto the host clock as
-  // the smallest host - sensor offset seen over sensor_clock_window seconds; latency_offset (s) is then
-  // subtracted to remove the minimum delivery delay that offset still contains.
-  this->declare_parameter<double>("sensor_clock_window", 1.0);
+  // the smallest host - shutter-close offset seen over sensor_clock_window seconds; latency_offset (s) is
+  // then subtracted to remove the minimum readout and delivery delay that offset still contains.
+  this->declare_parameter<double>("sensor_clock_window", 5.0);
   const double sensor_clock_window = this->get_parameter("sensor_clock_window").as_double();
   if (sensor_clock_window <= 0.0 || sensor_clock_window >= 60.0)
   {
@@ -602,11 +602,12 @@ int ScanControlDriver::ProcessAndPublishProfile(const void* data, size_t data_si
                                         &timing.enc_times2_or_digin);
   timing.received = received;
 
-  // Timestamp: mid-exposure, on the host clock
+  // Timestamp: mid-exposure, on the host clock. The clock is matched on shutter close, because the delay
+  // after it (readout, processing, transfer) does not depend on exposure, then stepped back half the exposure.
   const double exposure_s = SensorClock::Wrap(timing.shutter_closed - timing.shutter_opened);
-  const rclcpp::Time stamp(
-      sensor_clock_->ToHost(timing.shutter_opened + exposure_s / 2, received.nanoseconds()) - latency_offset_ns_,
-      received.get_clock_type());
+  const rclcpp::Time stamp(sensor_clock_->ToHost(timing.shutter_closed, received.nanoseconds()) -
+                               std::llround(exposure_s / 2 * 1e9) - latency_offset_ns_,
+                           received.get_clock_type());
   pcl_conversions::toPCL(stamp, point_cloud_msg->header.stamp);
 
   // Process buffer and publish point cloud
