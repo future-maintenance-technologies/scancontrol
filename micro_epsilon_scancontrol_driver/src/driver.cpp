@@ -35,6 +35,19 @@ ScanControlDriver::ScanControlDriver(const rclcpp::NodeOptions& options)
   this->declare_parameter<int>("partial_profile_data_width", 8);
   this->get_parameter_or("partial_profile_data_width", config_.pp_point_data_width, 8);
 
+  // Stamping: profiles are stamped at mid-exposure, mapped from the sensor clock onto the host clock as
+  // the smallest host - shutter-close offset seen over sensor_clock_window seconds; latency_offset (s) is
+  // then subtracted to remove the minimum readout and delivery delay that offset still contains.
+  this->declare_parameter<double>("sensor_clock_window", 5.0);
+  const double sensor_clock_window = this->get_parameter("sensor_clock_window").as_double();
+  if (sensor_clock_window <= 0.0 || sensor_clock_window >= 60.0)
+  {
+    throw std::invalid_argument("sensor_clock_window must be in (0, 60) s: the sensor clock wraps every 128 s");
+  }
+  sensor_clock_ = std::make_unique<SensorClock>(static_cast<int64_t>(sensor_clock_window * 1e9));
+  this->declare_parameter<double>("latency_offset", 0.0);
+  latency_offset_ns_ = static_cast<int64_t>(this->get_parameter("latency_offset").as_double() * 1e9);
+
   this->declare_parameter<double>("device_search_timeout", 5.0);
   double device_search_timeout;
   this->get_parameter_or("device_search_timeout", device_search_timeout, 5.0);
@@ -275,6 +288,8 @@ stop_initialization:
 
   // Advertise topic
   publisher = this->create_publisher<sensor_msgs::msg::PointCloud2>(config_.topic_name, 10);
+  timing_publisher =
+      this->create_publisher<micro_epsilon_scancontrol_msgs::msg::ProfileTiming>(config_.topic_name + "_timing", 10);
 
   using std::placeholders::_1;
   using std::placeholders::_2;
@@ -571,14 +586,29 @@ int ScanControlDriver::Profile2PointCloud()
 /* Process and publish profile */
 int ScanControlDriver::ProcessAndPublishProfile(const void* data, size_t data_size)
 {
-  // Timestamp
-  pcl_conversions::toPCL(this->get_clock()->now(), point_cloud_msg->header.stamp);
+  const rclcpp::Time received = this->get_clock()->now();
 
   // Copy sensor data to local buffer
   if (data != NULL && data_size == profile_buffer.size())
   {
     memcpy(&profile_buffer[0], data, data_size);
   }
+
+  // The sensor's own timing sits in the last 16 bytes of the profile: profile_number skips show lost
+  // profiles, and the shutter times give the capture time on the sensor clock.
+  micro_epsilon_scancontrol_msgs::msg::ProfileTiming timing;
+  CInterfaceLLT::Timestamp2TimeAndCount(&profile_buffer[profile_buffer.size() - 16], &timing.shutter_opened,
+                                        &timing.shutter_closed, &timing.profile_number,
+                                        &timing.enc_times2_or_digin);
+  timing.received = received;
+
+  // Timestamp: mid-exposure, on the host clock. The clock is matched on shutter close, because the delay
+  // after it (readout, processing, transfer) does not depend on exposure, then stepped back half the exposure.
+  const double exposure_s = SensorClock::Wrap(timing.shutter_closed - timing.shutter_opened);
+  const rclcpp::Time stamp(sensor_clock_->ToHost(timing.shutter_closed, received.nanoseconds()) -
+                               std::llround(exposure_s / 2 * 1e9) - latency_offset_ns_,
+                           received.get_clock_type());
+  pcl_conversions::toPCL(stamp, point_cloud_msg->header.stamp);
 
   // Process buffer and publish point cloud
   ScanControlDriver::Profile2PointCloud();
@@ -587,6 +617,9 @@ int ScanControlDriver::ProcessAndPublishProfile(const void* data, size_t data_si
   pcl::toROSMsg<pcl::PointXYZI>(*point_cloud_msg, output_msg);
 
   publisher->publish(output_msg);
+
+  timing.header = output_msg.header;
+  timing_publisher->publish(timing);
 
   return GENERAL_FUNCTION_OK;
 }
