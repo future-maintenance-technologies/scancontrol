@@ -7,6 +7,8 @@
 #include <pcl_conversions/pcl_conversions.h>
 
 #include <memory>
+#include <micro_epsilon_scancontrol_msgs/msg/profile_timing.hpp>
+#include <micro_epsilon_scancontrol_driver/sensor_clock.h>
 #include <micro_epsilon_scancontrol_msgs/srv/get_available_resolutions.hpp>
 #include <micro_epsilon_scancontrol_msgs/srv/get_duration.hpp>
 #include <micro_epsilon_scancontrol_msgs/srv/get_feature.hpp>
@@ -110,6 +112,7 @@ private:
 
   // ROS handles
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr publisher;
+  rclcpp::Publisher<micro_epsilon_scancontrol_msgs::msg::ProfileTiming>::SharedPtr timing_publisher;
   rclcpp::Service<micro_epsilon_scancontrol_msgs::srv::GetFeature>::SharedPtr get_feature_srv;
   rclcpp::Service<micro_epsilon_scancontrol_msgs::srv::SetFeature>::SharedPtr set_feature_srv;
   rclcpp::Service<micro_epsilon_scancontrol_msgs::srv::GetResolution>::SharedPtr get_resolution_srv;
@@ -131,6 +134,10 @@ private:
   std::vector<guint8> profile_buffer;
   std::vector<double> value_x, value_z;
   int lost_values;
+
+  // Stamps each profile at its mid-exposure on the host clock (see sensor_clock.h)
+  std::unique_ptr<SensorClock> sensor_clock_;
+  int64_t latency_offset_ns_ = 0;
   unsigned int lost_profiles;
   std::vector<unsigned short> maximum_intensity, threshold;
 
